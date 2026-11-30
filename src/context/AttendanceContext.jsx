@@ -435,6 +435,10 @@ export const AttendanceProvider = ({ children }) => {
   };
 
   // Modular sync functions for targeted, role-scoped table updates
+  const RESCUE_EMP_KEY = 'intime_rescued_emp_nov24_v1';
+  const RESCUE_DIARY_KEY = 'intime_rescued_diary_nov24_v1';
+  const RESCUE_REC_KEY = 'intime_rescued_rec_nov24_v1';
+
   const syncEmployees = async () => {
     try {
       if (!supabase) return { ok: false };
@@ -451,6 +455,23 @@ export const AttendanceProvider = ({ children }) => {
             cloudMap.set(item.id || item.email, item);
           }
         });
+
+        // One-time rescue for employees registered while old Supabase was locked (Nov 24-30)
+        if (!localStorage.getItem(RESCUE_EMP_KEY)) {
+          try {
+            const localEmps = JSON.parse(localStorage.getItem('intime_employees') || '[]');
+            const localUser = JSON.parse(localStorage.getItem('intime_user') || 'null');
+            const candidates = [...(Array.isArray(localEmps) ? localEmps : []), ...(localUser && localUser.roleType === 'EMPLOYEE' ? [localUser] : [])];
+            for (const emp of candidates) {
+              if (emp && emp.id && !isPrakashRecord(emp) && !cloudMap.has(emp.id)) {
+                const ok = await saveEmployeeToSupabase(emp);
+                if (ok) cloudMap.set(emp.id, emp);
+              }
+            }
+            safeSetLocalStorage(RESCUE_EMP_KEY, 'true');
+          } catch (rescueErr) {}
+        }
+
         const cloudEmps = Array.from(cloudMap.values());
         setEmployees(cloudEmps);
         safeSetLocalStorage('intime_employees', cloudEmps);
@@ -510,19 +531,22 @@ export const AttendanceProvider = ({ children }) => {
           }
         });
 
-        // Merge any local pending unsynced diaries instead of wiping them
+        // Merge any local pending unsynced diaries (plus one-time rescue for Nov 24-30 outage window)
         try {
+          const needsNovRescue = !localStorage.getItem(RESCUE_DIARY_KEY);
           const localRaw = localStorage.getItem('intime_work_diaries');
           const localDiaries = localRaw ? JSON.parse(localRaw) : [];
           for (const localDiary of localDiaries) {
-            if (localDiary && localDiary._pendingSync && (!scopeEmployeeId || localDiary.employeeId === scopeEmployeeId)) {
-              const cloudVersion = cloudMap.get(localDiary.id);
-              if (!cloudVersion) {
-                const ok = await saveWorkDiaryToSupabase(localDiary);
-                cloudMap.set(localDiary.id, ok ? stripPendingAndLargeData(localDiary, []) : localDiary);
-              }
+            if (!localDiary || isPrakashRecord(localDiary)) continue;
+            if (scopeEmployeeId && localDiary.employeeId !== scopeEmployeeId) continue;
+            const dDate = toComparableDate(localDiary.date);
+            const isOutageWindow = needsNovRescue && dDate >= '2026-11-24' && dDate <= '2026-11-30';
+            if ((localDiary._pendingSync || isOutageWindow) && !cloudMap.has(localDiary.id)) {
+              const ok = await saveWorkDiaryToSupabase(localDiary);
+              cloudMap.set(localDiary.id, ok ? stripPendingAndLargeData(localDiary, []) : localDiary);
             }
           }
+          if (needsNovRescue) safeSetLocalStorage(RESCUE_DIARY_KEY, 'true');
         } catch (mergeErr) {}
 
         const cloudDiaries = sortDiariesDescending(Array.from(cloudMap.values()));
@@ -584,20 +608,31 @@ export const AttendanceProvider = ({ children }) => {
           cloudMap.set(item.id, item);
         });
 
-        // Merge any unsynced local records created while offline/restricted
+        // Merge any unsynced local records (plus one-time rescue for Nov 24-30 outage window)
         try {
+          const needsNovRescue = !localStorage.getItem(RESCUE_REC_KEY);
           const localRaw = localStorage.getItem('intime_records');
           const localRecs = localRaw ? JSON.parse(localRaw) : [];
           for (const localRec of localRecs) {
-            if (localRec && localRec._pendingSync && (!scopeEmployeeId || localRec.employeeId === scopeEmployeeId)) {
+            if (!localRec || isPrakashRecord(localRec)) continue;
+            if (scopeEmployeeId && localRec.employeeId !== scopeEmployeeId) continue;
+            const rDate = toComparableDate(localRec.date || (localRec.clockInIso ? localRec.clockInIso.split('T')[0] : ''));
+            const isOutageWindow = needsNovRescue && rDate >= '2026-11-24' && rDate <= '2026-11-30';
+            if (localRec._pendingSync || isOutageWindow) {
               const cloudVersion = cloudMap.get(localRec.id);
               const localIsNewer = !cloudVersion || (localRec.status === 'CLOCK_OUT' && cloudVersion.status === 'CLOCK_IN');
               if (localIsNewer) {
-                const ok = await saveRecordToSupabase(localRec);
-                cloudMap.set(localRec.id, ok ? stripPendingAndLargeData(localRec, []) : localRec);
+                let recToSave = { ...localRec };
+                if (typeof recToSave.capturedPhoto === 'string' && recToSave.capturedPhoto.startsWith('data:')) {
+                  const res = await uploadFileResult(recToSave.capturedPhoto, 'selfies', `selfie_${recToSave.employeeId}_${recToSave.id}`);
+                  if (res.uploaded && res.url) recToSave.capturedPhoto = res.url;
+                }
+                const ok = await saveRecordToSupabase(recToSave);
+                cloudMap.set(recToSave.id, ok ? stripPendingAndLargeData(recToSave, []) : recToSave);
               }
             }
           }
+          if (needsNovRescue) safeSetLocalStorage(RESCUE_REC_KEY, 'true');
         } catch (mergeErr) {}
 
         // Persist reconciled records quietly without blocking render
