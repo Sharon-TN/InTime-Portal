@@ -16,7 +16,7 @@ import aventiqLogo from '../assets/aventiq-logo.png';
 import aventiqLogoDark from '../assets/aventiq-logo-dark.png';
 import {
   Users, CheckCircle, Clock, AlertCircle, Settings, Trash2, Sliders, MapPin,
-  BookOpen, Calendar, FileText, Folder, Radio, ShieldCheck, BarChart3, UserX, UserMinus, AlertTriangle, FileSpreadsheet, Zap
+  BookOpen, Calendar, FileText, Folder, Radio, ShieldCheck, BarChart3, UserX, UserMinus, AlertTriangle, FileSpreadsheet, Zap, RefreshCw
 } from 'lucide-react';
 
 export default function AdminDashboard() {
@@ -28,7 +28,9 @@ export default function AdminDashboard() {
     setShiftPolicy,
     clearAllData,
     deleteEmployeeAccount,
-    theme
+    theme,
+    refreshSync,
+    isSyncing
   } = useAttendance();
 
   const pendingLeavesCount = (leaves || []).filter(l => l.status === 'PENDING').length;
@@ -141,6 +143,17 @@ export default function AdminDashboard() {
           </div>
 
           <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+            <button
+              className="btn-secondary"
+              onClick={refreshSync}
+              disabled={isSyncing}
+              style={{ fontSize: '0.85rem' }}
+              title="Manually sync latest attendance records from Supabase"
+            >
+              <RefreshCw size={16} />
+              <span>{isSyncing ? 'Syncing...' : 'Sync Now'}</span>
+            </button>
+
             <button
               className="btn-secondary"
               onClick={() => setShowPolicyModal(true)}

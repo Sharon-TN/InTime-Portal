@@ -33,17 +33,17 @@ export const base64ToBlob = (base64DataUrl) => {
  * @param {string} preferredName - Desired filename
  * @returns {Promise<string>} Public CDN URL or original base64/fallback
  */
-export const uploadFileToStorage = async (fileInput, folder = 'uploads', preferredName = '') => {
-  if (!fileInput) return '';
+export const uploadFileResult = async (fileInput, folder = 'uploads', preferredName = '') => {
+  if (!fileInput) return { url: '', uploaded: false, error: null };
 
   // If it's already a hosted URL (http/https), no need to re-upload
   if (typeof fileInput === 'string' && (fileInput.startsWith('http://') || fileInput.startsWith('https://'))) {
-    return fileInput;
+    return { url: fileInput, uploaded: true, error: null };
   }
 
   try {
     if (!supabase || !supabase.storage) {
-      return fileInput;
+      return { url: fileInput, uploaded: false, error: 'Supabase Storage client unavailable' };
     }
 
     let fileBody = fileInput;
@@ -59,7 +59,7 @@ export const uploadFileToStorage = async (fileInput, folder = 'uploads', preferr
         else if (contentType.includes('pdf')) ext = 'pdf';
       }
       fileBody = base64ToBlob(fileInput);
-      if (!fileBody) return fileInput;
+      if (!fileBody) return { url: fileInput, uploaded: false, error: 'Invalid base64 payload' };
     } else if (fileInput instanceof Blob || fileInput instanceof File) {
       contentType = fileInput.type || 'application/octet-stream';
       if (fileInput.name) {
@@ -74,18 +74,18 @@ export const uploadFileToStorage = async (fileInput, folder = 'uploads', preferr
     const finalFileName = cleanBaseName.endsWith(`.${ext}`) ? cleanBaseName : `${cleanBaseName}.${ext}`;
     const filePath = `${folder}/${Date.now()}_${finalFileName}`;
 
+    // Long cacheControl (1 year) because paths are uniquely timestamped/immutable
     const { data, error } = await supabase.storage
       .from(STORAGE_BUCKET)
       .upload(filePath, fileBody, {
-        cacheControl: '3600',
+        cacheControl: '31536000',
         upsert: true,
         contentType: contentType
       });
 
     if (error) {
       console.warn(`Supabase Storage notice (${folder}):`, error.message);
-      // Fallback: Return original input so flow continues without error
-      return fileInput;
+      return { url: fileInput, uploaded: false, error: error.message };
     }
 
     // Retrieve public CDN URL
@@ -94,14 +94,19 @@ export const uploadFileToStorage = async (fileInput, folder = 'uploads', preferr
       .getPublicUrl(data.path);
 
     if (publicUrlData && publicUrlData.publicUrl) {
-      return publicUrlData.publicUrl;
+      return { url: publicUrlData.publicUrl, uploaded: true, error: null };
     }
 
-    return fileInput;
+    return { url: fileInput, uploaded: false, error: 'Could not resolve public URL' };
   } catch (err) {
     console.warn("Storage upload exception caught, using safe fallback:", err);
-    return fileInput;
+    return { url: fileInput, uploaded: false, error: err?.message || 'Storage upload failed' };
   }
+};
+
+export const uploadFileToStorage = async (fileInput, folder = 'uploads', preferredName = '') => {
+  const res = await uploadFileResult(fileInput, folder, preferredName);
+  return res.url;
 };
 
 /**

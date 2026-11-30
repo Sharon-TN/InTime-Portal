@@ -1,10 +1,106 @@
-import React, { createContext, useContext, useState, useEffect } from 'react';
+import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { INITIAL_EMPLOYEES, ADMIN_USER, DEFAULT_SHIFT_POLICY, generateInitialRecords } from '../mockData';
 import { getUserCoordinates, getAddressFromCoords, checkLateness, getISTTime, getISTDateString, sortDiariesDescending, toComparableDate, parseTimeToSeconds, toIstIso } from '../utils/geoUtils';
 import { supabase } from '../lib/supabase';
-import { uploadFileToStorage, deleteFileFromStorage } from '../utils/storageUtils';
+import { uploadFileToStorage, uploadFileResult, deleteFileFromStorage } from '../utils/storageUtils';
 
 const AttendanceContext = createContext(null);
+
+const SYNC_COOLDOWN_MS = 5 * 60 * 1000; // 5-minute cooldown for automatic background re-syncs
+const MAX_INLINE_DATA_URL_LEN = 150000; // Never embed large base64 files (> ~110 KB) in Postgres JSONB
+
+const formatSyncErrorMessage = (err) => {
+  const msg = typeof err === 'string' ? err : (err?.message || err?.details || '');
+  if (!msg) return 'Unable to sync with Supabase cloud database.';
+  if (msg.includes('exceed_egress_quota') || msg.includes('restricted')) {
+    return 'Supabase project is restricted (egress quota exceeded). Changes are saved locally and will sync once restored.';
+  }
+  return msg;
+};
+
+const stripPendingAndLargeData = (obj, fileKeys = ['fileData', 'capturedPhoto', 'avatar', 'esign']) => {
+  if (!obj || typeof obj !== 'object') return obj;
+  const { _pendingSync, ...rest } = obj;
+  const cleaned = { ...rest };
+  fileKeys.forEach((key) => {
+    const val = cleaned[key];
+    if (typeof val === 'string' && val.startsWith('data:') && val.length > MAX_INLINE_DATA_URL_LEN) {
+      cleaned[key] = null;
+    }
+  });
+  return cleaned;
+};
+
+const sortRecordsDescending = (list) => {
+  if (!Array.isArray(list)) return [];
+  return [...list].sort((a, b) => {
+    const dateA = a.date || (a.clockInIso ? a.clockInIso.split('T')[0] : '');
+    const dateB = b.date || (b.clockInIso ? b.clockInIso.split('T')[0] : '');
+    if (dateA !== dateB) return dateB.localeCompare(dateA);
+    const timeA = a.clockInIso ? new Date(a.clockInIso).getTime() : 0;
+    const timeB = b.clockInIso ? new Date(b.clockInIso).getTime() : 0;
+    if (timeA !== timeB) return timeB - timeA;
+    return (b.id || '').localeCompare(a.id || '');
+  });
+};
+
+const reconcileRecordWithDiaries = (item, allDiaries, todayIst) => {
+  const isPastDay = item.date && item.date < todayIst;
+
+  if (isPastDay) {
+    const matchingDiary = (allDiaries || []).find(d =>
+      d.employeeId === item.employeeId && (d.date === item.date || toComparableDate(d.date) === toComparableDate(item.date))
+    );
+
+    if (matchingDiary && matchingDiary.submittedAt) {
+      const submittedTime = matchingDiary.submittedAt;
+      const isAfterClockIn = !item.clockInTime || parseTimeToSeconds(submittedTime) >= parseTimeToSeconds(item.clockInTime);
+      if (isAfterClockIn && (item.autoClosed || item.status === 'CLOCK_IN' || (item.clockOutTime === '06:00 PM' && submittedTime !== '06:00 PM'))) {
+        const isEarly = parseTimeToSeconds(submittedTime) < parseTimeToSeconds('06:00 PM');
+        return {
+          changed: true,
+          record: {
+            ...item,
+            status: 'CLOCK_OUT',
+            clockOutTime: submittedTime,
+            clockOutIso: matchingDiary.createdAt || toIstIso(item.date, submittedTime),
+            workDiarySubmitted: true,
+            isEarlyClockOut: isEarly,
+            autoClosed: false
+          }
+        };
+      }
+    } else if (item.status === 'CLOCK_IN') {
+      return {
+        changed: true,
+        record: {
+          ...item,
+          status: 'CLOCK_OUT',
+          clockOutTime: '06:00 PM',
+          clockOutIso: `${item.date}T18:00:00+05:30`,
+          autoClosed: true
+        }
+      };
+    }
+  } else if (item.clockInTime && item.clockOutTime) {
+    const inSec = parseTimeToSeconds(item.clockInTime);
+    const outSec = parseTimeToSeconds(item.clockOutTime);
+    if (outSec < inSec) {
+      return {
+        changed: true,
+        record: {
+          ...item,
+          status: 'CLOCK_IN',
+          clockOutTime: null,
+          clockOutIso: null,
+          isEarlyClockOut: false
+        }
+      };
+    }
+  }
+
+  return { changed: false, record: item };
+};
 
 // Helper to generate a clean SVG initials avatar if no photo uploaded
 const generateInitialsAvatar = (name) => {
@@ -100,71 +196,11 @@ export const AttendanceProvider = ({ children }) => {
       try {
         const parsed = JSON.parse(saved).filter(r => !isPrakashRecord(r));
         const todayIst = getISTDateString();
-        const istTime = getISTTime();
         const savedDiariesRaw = localStorage.getItem('intime_work_diaries');
         const savedDiaries = savedDiariesRaw ? JSON.parse(savedDiariesRaw) : [];
 
-        const reconciled = parsed.map(item => {
-          const isPastDay = item.date && item.date < todayIst;
-
-          if (isPastDay) {
-            // Check if employee had submitted a work diary for this date
-            const matchingDiary = savedDiaries.find(d =>
-              d.employeeId === item.employeeId && (d.date === item.date || toComparableDate(d.date) === toComparableDate(item.date))
-            );
-
-            if (matchingDiary && matchingDiary.submittedAt) {
-              const submittedTime = matchingDiary.submittedAt;
-              const isAfterClockIn = !item.clockInTime || parseTimeToSeconds(submittedTime) >= parseTimeToSeconds(item.clockInTime);
-              if (isAfterClockIn && (item.autoClosed || item.status === 'CLOCK_IN' || (item.clockOutTime === '06:00 PM' && submittedTime !== '06:00 PM'))) {
-                const isEarly = parseTimeToSeconds(submittedTime) < parseTimeToSeconds('06:00 PM');
-                return {
-                  ...item,
-                  status: 'CLOCK_OUT',
-                  clockOutTime: submittedTime,
-                  clockOutIso: matchingDiary.createdAt || toIstIso(item.date, submittedTime),
-                  workDiarySubmitted: true,
-                  isEarlyClockOut: isEarly,
-                  autoClosed: false
-                };
-              }
-            } else if (item.status === 'CLOCK_IN') {
-              return {
-                ...item,
-                status: 'CLOCK_OUT',
-                clockOutTime: '06:00 PM',
-                clockOutIso: `${item.date}T18:00:00+05:30`,
-                autoClosed: true
-              };
-            }
-          } else {
-            // For current working day: active shifts must remain active
-            if (item.clockInTime && item.clockOutTime) {
-              const inSec = parseTimeToSeconds(item.clockInTime);
-              const outSec = parseTimeToSeconds(item.clockOutTime);
-              if (outSec < inSec) {
-                return {
-                  ...item,
-                  status: 'CLOCK_IN',
-                  clockOutTime: null,
-                  clockOutIso: null,
-                  isEarlyClockOut: false
-                };
-              }
-            }
-          }
-          return item;
-        });
-        // Sort latest date first
-        reconciled.sort((a, b) => {
-          const dateA = a.date || (a.clockInIso ? a.clockInIso.split('T')[0] : '');
-          const dateB = b.date || (b.clockInIso ? b.clockInIso.split('T')[0] : '');
-          if (dateA !== dateB) return dateB.localeCompare(dateA);
-          const timeA = a.clockInIso ? new Date(a.clockInIso).getTime() : 0;
-          const timeB = b.clockInIso ? new Date(b.clockInIso).getTime() : 0;
-          return timeB - timeA;
-        });
-        return reconciled;
+        const reconciled = parsed.map(item => reconcileRecordWithDiaries(item, savedDiaries, todayIst).record);
+        return sortRecordsDescending(reconciled);
       } catch (e) {
         console.error("Failed to parse saved records", e);
       }
@@ -178,6 +214,23 @@ export const AttendanceProvider = ({ children }) => {
     const saved = localStorage.getItem('intime_user');
     return saved ? JSON.parse(saved) : null;
   });
+
+  // Cloud sync status & error state
+  const [syncError, setSyncError] = useState(null);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [lastSyncedAt, setLastSyncedAt] = useState(null);
+  const currentUserRef = useRef(currentUser);
+  const lastSyncTimestampRef = useRef(0);
+  const syncInFlightRef = useRef(null);
+  const syncErrorRef = useRef(null);
+
+  useEffect(() => {
+    currentUserRef.current = currentUser;
+  }, [currentUser]);
+
+  useEffect(() => {
+    syncErrorRef.current = syncError;
+  }, [syncError]);
 
   // Shift policy config
   const [shiftPolicy, setShiftPolicy] = useState(() => {
@@ -220,105 +273,158 @@ export const AttendanceProvider = ({ children }) => {
   // Helper push functions for instant database writes with error checking
   const saveEmployeeToSupabase = async (emp) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanEmp = stripPendingAndLargeData(emp, ['avatar', 'esign']);
       const { error } = await supabase.from('employees').upsert({
-        id: emp.id,
-        employee_id: emp.employeeId || '',
-        name: emp.name,
-        email: emp.email,
-        department: emp.department,
-        data: emp
+        id: cleanEmp.id,
+        employee_id: cleanEmp.employeeId || '',
+        name: cleanEmp.name,
+        email: cleanEmp.email,
+        department: cleanEmp.department,
+        data: cleanEmp
       });
       if (error) {
         console.error("Supabase Employee Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
       }
+      return true;
     } catch (e) {
       console.warn("Supabase write employee notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const saveRecordToSupabase = async (rec) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanRec = stripPendingAndLargeData(rec, ['capturedPhoto']);
       const { error } = await supabase.from('attendance_records').upsert({
-        id: rec.id,
-        employee_id: rec.employeeId,
-        date: rec.date,
-        data: rec
+        id: cleanRec.id,
+        employee_id: cleanRec.employeeId,
+        date: cleanRec.date,
+        data: cleanRec
       });
-      if (error) console.error("Supabase Record Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Record Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write record notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const savePayslipToSupabase = async (pay) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanPay = stripPendingAndLargeData(pay, ['fileData']);
       const { error } = await supabase.from('payslips').upsert({
-        id: pay.id,
-        employee_id: pay.employeeId,
-        data: pay
+        id: cleanPay.id,
+        employee_id: cleanPay.employeeId,
+        data: cleanPay
       });
-      if (error) console.error("Supabase Payslip Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Payslip Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write payslip notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const saveDocumentToSupabase = async (doc) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanDoc = stripPendingAndLargeData(doc, ['fileData']);
       const { error } = await supabase.from('documents').upsert({
-        id: doc.id,
-        employee_id: doc.employeeId,
-        data: doc
+        id: cleanDoc.id,
+        employee_id: cleanDoc.employeeId,
+        data: cleanDoc
       });
-      if (error) console.error("Supabase Document Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Document Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write document notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const saveLeaveToSupabase = async (leave) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanLeave = stripPendingAndLargeData(leave, []);
       const { error } = await supabase.from('leaves').upsert({
-        id: leave.id,
-        employee_id: leave.employeeId,
-        data: leave
+        id: cleanLeave.id,
+        employee_id: cleanLeave.employeeId,
+        data: cleanLeave
       });
-      if (error) console.error("Supabase Leave Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Leave Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write leave notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const saveWorkDiaryToSupabase = async (diary) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
+      const cleanDiary = stripPendingAndLargeData(diary, []);
       const { error } = await supabase.from('work_diaries').upsert({
-        id: diary.id,
-        employee_id: diary.employeeId,
-        data: diary
+        id: cleanDiary.id,
+        employee_id: cleanDiary.employeeId,
+        data: cleanDiary
       });
-      if (error) console.error("Supabase Diary Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Diary Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write diary notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
   const saveShiftPolicyToSupabase = async (policy) => {
     try {
-      if (!supabase) return;
+      if (!supabase) return false;
       const { error } = await supabase.from('work_diaries').upsert({
         id: 'SYSTEM_SHIFT_POLICY',
         employee_id: 'SYSTEM',
         data: policy
       });
-      if (error) console.error("Supabase Policy Upsert Error:", error);
+      if (error) {
+        console.error("Supabase Policy Upsert Error:", error);
+        setSyncError(formatSyncErrorMessage(error));
+        return false;
+      }
+      return true;
     } catch (e) {
       console.warn("Supabase write policy notice:", e);
+      setSyncError(formatSyncErrorMessage(e));
+      return false;
     }
   };
 
@@ -328,13 +434,16 @@ export const AttendanceProvider = ({ children }) => {
     saveShiftPolicyToSupabase(newPolicy);
   };
 
-  // Modular sync functions for targeted table updates
+  // Modular sync functions for targeted, role-scoped table updates
   const syncEmployees = async () => {
     try {
-      if (!supabase) return;
-      const { data: emps, error: empErr } = await supabase.from('employees').select('*');
-      if (empErr) console.error("Sync Employees Error:", empErr);
-      if (!empErr && emps !== null) {
+      if (!supabase) return { ok: false };
+      const { data: emps, error: empErr } = await supabase.from('employees').select('id,employee_id,data');
+      if (empErr) {
+        console.error("Sync Employees Error:", empErr);
+        return { ok: false, error: empErr };
+      }
+      if (emps !== null) {
         const cloudMap = new Map();
         emps.forEach(row => {
           const item = row.data ? { ...row.data, id: row.id, employeeId: row.employee_id || row.data.employeeId } : row;
@@ -345,167 +454,46 @@ export const AttendanceProvider = ({ children }) => {
         const cloudEmps = Array.from(cloudMap.values());
         setEmployees(cloudEmps);
         safeSetLocalStorage('intime_employees', cloudEmps);
+        return { ok: true };
       }
+      return { ok: false };
     } catch (e) {
       console.warn("Employees sync notice:", e);
+      return { ok: false, error: e };
     }
   };
 
-  const syncRecords = async () => {
+  const syncShiftPolicyOnly = async () => {
     try {
-      if (!supabase) return;
-      const [recsResult, diariesResult] = await Promise.allSettled([
-        supabase.from('attendance_records').select('*'),
-        supabase.from('work_diaries').select('*')
-      ]);
-
-      const recs = recsResult.status === 'fulfilled' && recsResult.value.data ? recsResult.value.data : null;
-      const allDiaries = diariesResult.status === 'fulfilled' && diariesResult.value.data
-        ? diariesResult.value.data.map(row => row.data ? { ...row.data, id: row.id } : row).filter(d => d.id !== 'SYSTEM_SHIFT_POLICY')
-        : [];
-
-      if (recs !== null) {
-        const cloudMap = new Map();
-        const todayIst = getISTDateString();
-        const istTime = getISTTime();
-
-        recs.forEach(row => {
-          let item = row.data ? { ...row.data, id: row.id } : row;
-          if (isPrakashRecord(item)) return;
-
-          // Auto-reconcile with submitted work diaries ONLY for PAST days
-          const isPastDay = item.date && item.date < todayIst;
-
-          if (isPastDay) {
-            const matchingDiary = allDiaries.find(d =>
-              d.employeeId === item.employeeId && (d.date === item.date || toComparableDate(d.date) === toComparableDate(item.date))
-            );
-
-            if (matchingDiary && matchingDiary.submittedAt) {
-              const submittedTime = matchingDiary.submittedAt;
-              const isAfterClockIn = !item.clockInTime || parseTimeToSeconds(submittedTime) >= parseTimeToSeconds(item.clockInTime);
-              if (isAfterClockIn && (item.autoClosed || item.status === 'CLOCK_IN' || (item.clockOutTime === '06:00 PM' && submittedTime !== '06:00 PM'))) {
-                const isEarly = parseTimeToSeconds(submittedTime) < parseTimeToSeconds('06:00 PM');
-                item = {
-                  ...item,
-                  status: 'CLOCK_OUT',
-                  clockOutTime: submittedTime,
-                  clockOutIso: matchingDiary.createdAt || toIstIso(item.date, submittedTime),
-                  workDiarySubmitted: true,
-                  isEarlyClockOut: isEarly,
-                  autoClosed: false
-                };
-                saveRecordToSupabase(item);
-              }
-            } else if (item.status === 'CLOCK_IN') {
-              item = {
-                ...item,
-                status: 'CLOCK_OUT',
-                clockOutTime: '06:00 PM',
-                clockOutIso: `${item.date}T18:00:00+05:30`,
-                autoClosed: true
-              };
-              saveRecordToSupabase(item);
-            }
-          } else {
-            // For current working day: active shifts (CLOCK_IN) must remain active
-            if (item.clockInTime && item.clockOutTime) {
-              const inSec = parseTimeToSeconds(item.clockInTime);
-              const outSec = parseTimeToSeconds(item.clockOutTime);
-              if (outSec < inSec) {
-                item = {
-                  ...item,
-                  status: 'CLOCK_IN',
-                  clockOutTime: null,
-                  clockOutIso: null,
-                  isEarlyClockOut: false
-                };
-                saveRecordToSupabase(item);
-              }
-            }
-          }
-
-          cloudMap.set(item.id, item);
-        });
-        const cloudRecs = Array.from(cloudMap.values());
-        // Sort latest date first, followed by yesterday, day before, etc.
-        cloudRecs.sort((a, b) => {
-          const dateA = a.date || (a.clockInIso ? a.clockInIso.split('T')[0] : '');
-          const dateB = b.date || (b.clockInIso ? b.clockInIso.split('T')[0] : '');
-          if (dateA !== dateB) return dateB.localeCompare(dateA);
-          const timeA = a.clockInIso ? new Date(a.clockInIso).getTime() : 0;
-          const timeB = b.clockInIso ? new Date(b.clockInIso).getTime() : 0;
-          return timeB - timeA;
-        });
-        setRecords(cloudRecs);
-        safeSetLocalStorage('intime_records', cloudRecs);
+      if (!supabase) return { ok: false };
+      const { data, error } = await supabase
+        .from('work_diaries')
+        .select('id,data')
+        .eq('id', 'SYSTEM_SHIFT_POLICY')
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      if (data && data.data) {
+        setShiftPolicy(data.data);
+        safeSetLocalStorage('intime_shift_policy', data.data);
       }
+      return { ok: true };
     } catch (e) {
-      console.warn("Records sync notice:", e);
+      return { ok: false, error: e };
     }
   };
 
-  const syncPayslips = async () => {
+  const syncWorkDiaries = async (scopeEmployeeId = null) => {
     try {
-      if (!supabase) return;
-      const { data: pays } = await supabase.from('payslips').select('*');
-      if (pays !== null) {
-        const cloudMap = new Map();
-        pays.forEach(row => {
-          const item = row.data ? { ...row.data, id: row.id } : row;
-          cloudMap.set(item.id, item);
-        });
-        const cloudPays = Array.from(cloudMap.values());
-        setPayslips(cloudPays);
-        safeSetLocalStorage('intime_payslips', cloudPays);
+      if (!supabase) return { ok: false, diaries: [] };
+      let query = supabase.from('work_diaries').select('id,employee_id,data');
+      if (scopeEmployeeId) {
+        query = query.in('employee_id', [scopeEmployeeId, 'SYSTEM']);
       }
-    } catch (e) {
-      console.warn("Payslips sync notice:", e);
-    }
-  };
-
-  const syncDocuments = async () => {
-    try {
-      if (!supabase) return;
-      const { data: docs } = await supabase.from('documents').select('*');
-      if (docs !== null) {
-        const cloudMap = new Map();
-        docs.forEach(row => {
-          const item = row.data ? { ...row.data, id: row.id } : row;
-          cloudMap.set(item.id, item);
-        });
-        const cloudDocs = Array.from(cloudMap.values());
-        setDocuments(cloudDocs);
-        safeSetLocalStorage('intime_documents', cloudDocs);
+      const { data: diaries, error } = await query;
+      if (error) {
+        console.error("Sync Work Diaries Error:", error);
+        return { ok: false, error, diaries: [] };
       }
-    } catch (e) {
-      console.warn("Documents sync notice:", e);
-    }
-  };
-
-  const syncLeaves = async () => {
-    try {
-      if (!supabase) return;
-      const { data: levs } = await supabase.from('leaves').select('*');
-      if (levs !== null) {
-        const cloudMap = new Map();
-        levs.forEach(row => {
-          const item = row.data ? { ...row.data, id: row.id } : row;
-          cloudMap.set(item.id, item);
-        });
-        const cloudLevs = Array.from(cloudMap.values());
-        setLeaves(cloudLevs);
-        safeSetLocalStorage('intime_leaves', cloudLevs);
-      }
-    } catch (e) {
-      console.warn("Leaves sync notice:", e);
-    }
-  };
-
-  const syncWorkDiaries = async () => {
-    try {
-      if (!supabase) return;
-      const { data: diaries } = await supabase.from('work_diaries').select('*');
       if (diaries !== null) {
         const policyRow = diaries.find(d => d.id === 'SYSTEM_SHIFT_POLICY');
         if (policyRow && policyRow.data) {
@@ -521,26 +509,255 @@ export const AttendanceProvider = ({ children }) => {
             cloudMap.set(item.id, item);
           }
         });
+
+        // Merge any local pending unsynced diaries instead of wiping them
+        try {
+          const localRaw = localStorage.getItem('intime_work_diaries');
+          const localDiaries = localRaw ? JSON.parse(localRaw) : [];
+          for (const localDiary of localDiaries) {
+            if (localDiary && localDiary._pendingSync && (!scopeEmployeeId || localDiary.employeeId === scopeEmployeeId)) {
+              const cloudVersion = cloudMap.get(localDiary.id);
+              if (!cloudVersion) {
+                const ok = await saveWorkDiaryToSupabase(localDiary);
+                cloudMap.set(localDiary.id, ok ? stripPendingAndLargeData(localDiary, []) : localDiary);
+              }
+            }
+          }
+        } catch (mergeErr) {}
+
         const cloudDiaries = sortDiariesDescending(Array.from(cloudMap.values()));
         setWorkDiaries(cloudDiaries);
         safeSetLocalStorage('intime_work_diaries', cloudDiaries);
+        return { ok: true, diaries: cloudDiaries };
       }
+      return { ok: false, diaries: [] };
     } catch (e) {
       console.warn("Work diaries sync notice:", e);
+      return { ok: false, error: e, diaries: [] };
     }
   };
 
-  // Sync all data collections with Supabase
-  const syncWithSupabase = async () => {
-    await Promise.allSettled([
-      syncEmployees(),
-      syncRecords(),
-      syncPayslips(),
-      syncDocuments(),
-      syncLeaves(),
-      syncWorkDiaries()
-    ]);
+  const syncRecords = async (scopeEmployeeId = null, preloadedDiaries = null) => {
+    try {
+      if (!supabase) return { ok: false };
+      let query = supabase.from('attendance_records').select('id,employee_id,date,data');
+      if (scopeEmployeeId) {
+        query = query.eq('employee_id', scopeEmployeeId);
+      }
+
+      const [recsResult, diariesData] = await Promise.all([
+        query,
+        preloadedDiaries !== null
+          ? Promise.resolve(preloadedDiaries)
+          : supabase
+              .from('work_diaries')
+              .select('id,employee_id,data')
+              .then(res => (res.data || []).map(row => row.data ? { ...row.data, id: row.id } : row).filter(d => d.id !== 'SYSTEM_SHIFT_POLICY'))
+              .catch(() => [])
+      ]);
+
+      if (recsResult.error) {
+        console.error("Sync Records Error:", recsResult.error);
+        return { ok: false, error: recsResult.error };
+      }
+
+      const recs = recsResult.data;
+      const allDiaries = Array.isArray(diariesData) ? diariesData : [];
+
+      if (recs !== null) {
+        const cloudMap = new Map();
+        const todayIst = getISTDateString();
+        const activeUser = currentUserRef.current;
+        const canPersistReconciliation = activeUser?.roleType === 'ADMIN';
+        const reconciledToPersist = [];
+
+        recs.forEach(row => {
+          let item = row.data ? { ...row.data, id: row.id } : row;
+          if (isPrakashRecord(item)) return;
+
+          const { changed, record: reconciledItem } = reconcileRecordWithDiaries(item, allDiaries, todayIst);
+          item = reconciledItem;
+          if (changed && (canPersistReconciliation || item.employeeId === activeUser?.id)) {
+            reconciledToPersist.push(item);
+          }
+
+          cloudMap.set(item.id, item);
+        });
+
+        // Merge any unsynced local records created while offline/restricted
+        try {
+          const localRaw = localStorage.getItem('intime_records');
+          const localRecs = localRaw ? JSON.parse(localRaw) : [];
+          for (const localRec of localRecs) {
+            if (localRec && localRec._pendingSync && (!scopeEmployeeId || localRec.employeeId === scopeEmployeeId)) {
+              const cloudVersion = cloudMap.get(localRec.id);
+              const localIsNewer = !cloudVersion || (localRec.status === 'CLOCK_OUT' && cloudVersion.status === 'CLOCK_IN');
+              if (localIsNewer) {
+                const ok = await saveRecordToSupabase(localRec);
+                cloudMap.set(localRec.id, ok ? stripPendingAndLargeData(localRec, []) : localRec);
+              }
+            }
+          }
+        } catch (mergeErr) {}
+
+        // Persist reconciled records quietly without blocking render
+        if (reconciledToPersist.length > 0) {
+          Promise.allSettled(reconciledToPersist.map(r => saveRecordToSupabase(r)));
+        }
+
+        const cloudRecs = sortRecordsDescending(Array.from(cloudMap.values()));
+        setRecords(cloudRecs);
+        safeSetLocalStorage('intime_records', cloudRecs);
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch (e) {
+      console.warn("Records sync notice:", e);
+      return { ok: false, error: e };
+    }
   };
+
+  const syncPayslips = async (scopeEmployeeId = null) => {
+    try {
+      if (!supabase) return { ok: false };
+      let query = supabase.from('payslips').select('id,employee_id,data');
+      if (scopeEmployeeId) {
+        query = query.eq('employee_id', scopeEmployeeId);
+      }
+      const { data: pays, error } = await query;
+      if (error) return { ok: false, error };
+      if (pays !== null) {
+        const cloudMap = new Map();
+        pays.forEach(row => {
+          const item = row.data ? { ...row.data, id: row.id } : row;
+          cloudMap.set(item.id, item);
+        });
+        const cloudPays = Array.from(cloudMap.values());
+        setPayslips(cloudPays);
+        safeSetLocalStorage('intime_payslips', cloudPays);
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch (e) {
+      console.warn("Payslips sync notice:", e);
+      return { ok: false, error: e };
+    }
+  };
+
+  const syncDocuments = async (scopeEmployeeId = null) => {
+    try {
+      if (!supabase) return { ok: false };
+      let query = supabase.from('documents').select('id,employee_id,data');
+      if (scopeEmployeeId) {
+        query = query.eq('employee_id', scopeEmployeeId);
+      }
+      const { data: docs, error } = await query;
+      if (error) return { ok: false, error };
+      if (docs !== null) {
+        const cloudMap = new Map();
+        docs.forEach(row => {
+          const item = row.data ? { ...row.data, id: row.id } : row;
+          cloudMap.set(item.id, item);
+        });
+        const cloudDocs = Array.from(cloudMap.values());
+        setDocuments(cloudDocs);
+        safeSetLocalStorage('intime_documents', cloudDocs);
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch (e) {
+      console.warn("Documents sync notice:", e);
+      return { ok: false, error: e };
+    }
+  };
+
+  const syncLeaves = async (scopeEmployeeId = null) => {
+    try {
+      if (!supabase) return { ok: false };
+      let query = supabase.from('leaves').select('id,employee_id,data');
+      if (scopeEmployeeId) {
+        query = query.eq('employee_id', scopeEmployeeId);
+      }
+      const { data: levs, error } = await query;
+      if (error) return { ok: false, error };
+      if (levs !== null) {
+        const cloudMap = new Map();
+        levs.forEach(row => {
+          const item = row.data ? { ...row.data, id: row.id } : row;
+          cloudMap.set(item.id, item);
+        });
+        const cloudLevs = Array.from(cloudMap.values());
+        setLeaves(cloudLevs);
+        safeSetLocalStorage('intime_leaves', cloudLevs);
+        return { ok: true };
+      }
+      return { ok: false };
+    } catch (e) {
+      console.warn("Leaves sync notice:", e);
+      return { ok: false, error: e };
+    }
+  };
+
+  // Role-scoped, cooldown-protected cloud sync (minimizes Supabase egress)
+  const syncWithSupabase = useCallback(async ({ force = false, userOverride = undefined } = {}) => {
+    if (!supabase) return;
+
+    const now = Date.now();
+    if (!force && syncInFlightRef.current) {
+      return syncInFlightRef.current;
+    }
+    if (!force && now - lastSyncTimestampRef.current < SYNC_COOLDOWN_MS) {
+      return;
+    }
+
+    const activeUser = userOverride !== undefined ? userOverride : currentUserRef.current;
+
+    const runSync = async () => {
+      setIsSyncing(true);
+      try {
+        if (!activeUser) {
+          // On login screen: only fetch employees & shift policy (skip heavy attendance/payslips/docs tables)
+          const [empRes, polRes] = await Promise.all([syncEmployees(), syncShiftPolicyOnly()]);
+          const firstErr = empRes?.error || polRes?.error;
+          if (firstErr) {
+            setSyncError(formatSyncErrorMessage(firstErr));
+          } else {
+            setSyncError(null);
+            lastSyncTimestampRef.current = Date.now();
+            setLastSyncedAt(new Date().toISOString());
+          }
+          return;
+        }
+
+        const scopeEmployeeId = activeUser.roleType === 'ADMIN' ? null : activeUser.id;
+        // Fetch diaries once and reuse for record reconciliation (avoids duplicate work_diaries query)
+        const [empRes, diaryRes, paysRes, docsRes, leavesRes] = await Promise.all([
+          syncEmployees(),
+          syncWorkDiaries(scopeEmployeeId),
+          syncPayslips(scopeEmployeeId),
+          syncDocuments(scopeEmployeeId),
+          syncLeaves(scopeEmployeeId)
+        ]);
+        const recRes = await syncRecords(scopeEmployeeId, diaryRes?.ok ? diaryRes.diaries : null);
+
+        const firstErr = empRes?.error || diaryRes?.error || recRes?.error || paysRes?.error || docsRes?.error || leavesRes?.error;
+        if (firstErr) {
+          setSyncError(formatSyncErrorMessage(firstErr));
+        } else {
+          setSyncError(null);
+          lastSyncTimestampRef.current = Date.now();
+          setLastSyncedAt(new Date().toISOString());
+        }
+      } finally {
+        setIsSyncing(false);
+        syncInFlightRef.current = null;
+      }
+    };
+
+    const promise = runSync();
+    syncInFlightRef.current = promise;
+    return promise;
+  }, []);
 
   // Proactive cleanup of any legacy cached entries for Prakash from localStorage
   useEffect(() => {
@@ -564,23 +781,52 @@ export const AttendanceProvider = ({ children }) => {
     } catch (e) {}
   }, []);
 
-  // Push local storage employee profiles up to Supabase on load (for newly seeded profiles)
+  // Re-sync scoped data whenever authenticated user changes (login / logout)
+  const currentUserId = currentUser?.id || null;
+  const currentUserRole = currentUser?.roleType || null;
   useEffect(() => {
-    if (employees && employees.length > 0) {
-      employees.forEach(emp => {
-        if (!isPrakashRecord(emp)) {
-          saveEmployeeToSupabase(emp);
+    syncWithSupabase({ force: true, userOverride: currentUserRef.current });
+  }, [currentUserId, currentUserRole, syncWithSupabase]);
+
+  // Supabase Realtime Incremental Synchronization (0 REST egress for live updates)
+  useEffect(() => {
+    const applyRealtimeChange = (payload, setter, storageKey, { isScoped = true, postProcess = null, mapRow = null } = {}) => {
+      const eventType = payload?.eventType;
+      const activeUser = currentUserRef.current;
+
+      if (eventType === 'DELETE') {
+        const deletedId = payload?.old?.id;
+        if (!deletedId) return;
+        setter(prev => {
+          const next = prev.filter(item => item.id !== deletedId);
+          safeSetLocalStorage(storageKey, next);
+          return next;
+        });
+        return;
+      }
+
+      const row = payload?.new;
+      if (!row) return;
+
+      const item = mapRow ? mapRow(row) : (row.data ? { ...row.data, id: row.id } : row);
+      if (!item || isPrakashRecord(item)) return;
+
+      if (isScoped) {
+        if (!activeUser) return;
+        if (activeUser.roleType !== 'ADMIN' && item.employeeId !== activeUser.id) {
+          return;
         }
+      }
+
+      setter(prev => {
+        const exists = prev.some(x => x.id === item.id);
+        const merged = exists ? prev.map(x => (x.id === item.id ? item : x)) : [item, ...prev];
+        const finalList = postProcess ? postProcess(merged) : merged;
+        safeSetLocalStorage(storageKey, finalList);
+        return finalList;
       });
-    }
-  }, []);
+    };
 
-  // Supabase Realtime Event-Driven Synchronization (100% Free-Tier Compliant)
-  useEffect(() => {
-    // 1. Initial complete synchronization
-    syncWithSupabase();
-
-    // 2. Realtime WebSocket subscription for instant event-driven updates across all clients
     let channel = null;
     try {
       if (supabase && supabase.channel) {
@@ -589,48 +835,64 @@ export const AttendanceProvider = ({ children }) => {
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'employees' },
-            () => {
-              syncEmployees();
+            (payload) => {
+              applyRealtimeChange(payload, setEmployees, 'intime_employees', {
+                isScoped: false,
+                mapRow: (row) => (row.data ? { ...row.data, id: row.id, employeeId: row.employee_id || row.data.employeeId } : row)
+              });
             }
           )
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'attendance_records' },
-            () => {
-              syncRecords();
+            (payload) => {
+              applyRealtimeChange(payload, setRecords, 'intime_records', {
+                isScoped: true,
+                postProcess: sortRecordsDescending
+              });
             }
           )
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'payslips' },
-            () => {
-              syncPayslips();
+            (payload) => {
+              applyRealtimeChange(payload, setPayslips, 'intime_payslips', { isScoped: true });
             }
           )
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'documents' },
-            () => {
-              syncDocuments();
+            (payload) => {
+              applyRealtimeChange(payload, setDocuments, 'intime_documents', { isScoped: true });
             }
           )
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'leaves' },
-            () => {
-              syncLeaves();
+            (payload) => {
+              applyRealtimeChange(payload, setLeaves, 'intime_leaves', { isScoped: true });
             }
           )
           .on(
             'postgres_changes',
             { event: '*', schema: 'public', table: 'work_diaries' },
-            () => {
-              syncWorkDiaries();
+            (payload) => {
+              const row = payload?.new;
+              if (row?.id === 'SYSTEM_SHIFT_POLICY' && row.data) {
+                setShiftPolicy(row.data);
+                safeSetLocalStorage('intime_shift_policy', row.data);
+                return;
+              }
+              if (payload?.old?.id === 'SYSTEM_SHIFT_POLICY') return;
+              applyRealtimeChange(payload, setWorkDiaries, 'intime_work_diaries', {
+                isScoped: true,
+                postProcess: sortDiariesDescending
+              });
             }
           )
           .subscribe((status) => {
             if (status === 'SUBSCRIBED') {
-              console.log('Supabase Realtime connected: live event-driven sync active');
+              console.log('Supabase Realtime connected: incremental live sync active');
             }
           });
       }
@@ -638,24 +900,19 @@ export const AttendanceProvider = ({ children }) => {
       console.warn("Realtime subscription setup notice:", err);
     }
 
-    // 3. Instant re-sync on tab focus (e.g. when user wakes laptop or switches back to InTime)
+    // Cooldown-throttled re-sync when tab returns to focus (max once per 5 minutes)
     const handleVisibilityChange = () => {
       if (document.visibilityState === 'visible') {
-        syncWithSupabase();
+        syncWithSupabase({ force: false });
       }
     };
     document.addEventListener('visibilitychange', handleVisibilityChange);
 
-    // 4. Instant re-sync when network reconnects
+    // Re-sync when network reconnects (bypass cooldown only if a previous sync failed)
     const handleOnline = () => {
-      syncWithSupabase();
+      syncWithSupabase({ force: !!syncErrorRef.current });
     };
     window.addEventListener('online', handleOnline);
-
-    // 5. Relaxed low-frequency safety heartbeat (every 90 seconds instead of 3 seconds)
-    const heartbeat = setInterval(() => {
-      syncWithSupabase();
-    }, 90000);
 
     return () => {
       if (channel && supabase) {
@@ -663,9 +920,8 @@ export const AttendanceProvider = ({ children }) => {
       }
       document.removeEventListener('visibilitychange', handleVisibilityChange);
       window.removeEventListener('online', handleOnline);
-      clearInterval(heartbeat);
     };
-  }, []);
+  }, [syncWithSupabase]);
 
   // Sync to local storage safely
   useEffect(() => {
@@ -821,8 +1077,35 @@ export const AttendanceProvider = ({ children }) => {
     };
 
     setEmployees(prev => [...prev, newProfile]);
-    saveEmployeeToSupabase(newProfile);
     setCurrentUser(newProfile);
+
+    // Offload avatar & e-sign data URLs to Storage asynchronously before saving profile to Postgres
+    (async () => {
+      let updatedProfile = { ...newProfile };
+      let changed = false;
+
+      if (typeof updatedProfile.avatar === 'string' && updatedProfile.avatar.startsWith('data:image/')) {
+        const res = await uploadFileResult(updatedProfile.avatar, 'avatars', `avatar_${updatedProfile.id}`);
+        if (res.uploaded && res.url) {
+          updatedProfile.avatar = res.url;
+          changed = true;
+        }
+      }
+      if (typeof updatedProfile.esign === 'string' && updatedProfile.esign.startsWith('data:image/')) {
+        const res = await uploadFileResult(updatedProfile.esign, 'esigns', `esign_${updatedProfile.id}`);
+        if (res.uploaded && res.url) {
+          updatedProfile.esign = res.url;
+          changed = true;
+        }
+      }
+
+      if (changed) {
+        setEmployees(prev => prev.map(e => (e.id === updatedProfile.id ? updatedProfile : e)));
+        setCurrentUser(prev => (prev?.id === updatedProfile.id ? updatedProfile : prev));
+      }
+      await saveEmployeeToSupabase(updatedProfile);
+    })();
+
     return { success: true, user: newProfile };
   };
 
@@ -878,7 +1161,7 @@ export const AttendanceProvider = ({ children }) => {
       }
 
       const now = new Date();
-      const todayStr = now.toISOString().split('T')[0];
+      const todayStr = getISTDateString();
       const timeString = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: true });
       const lateness = checkLateness(now, shiftPolicy.startTime, shiftPolicy.graceMinutes);
 
@@ -898,10 +1181,15 @@ export const AttendanceProvider = ({ children }) => {
         coordinates: coords,
         capturedPhoto: finalPhotoUrl,
         accuracy: 10,
+        _pendingSync: true
       };
 
       setRecords(prev => [newRecord, ...prev]);
-      saveRecordToSupabase(newRecord);
+      saveRecordToSupabase(newRecord).then((ok) => {
+        if (ok) {
+          setRecords(prev => prev.map(r => (r.id === newRecord.id ? stripPendingAndLargeData(r, []) : r)));
+        }
+      });
       return { success: true, record: newRecord };
     } catch (err) {
       console.error("Clock in failed:", err);
@@ -938,7 +1226,8 @@ export const AttendanceProvider = ({ children }) => {
       shiftNotes: workDiaryData.shiftNotes || '',
       submittedAt: existingDiary?.submittedAt || timeString,
       updatedAt: timeString,
-      createdAt: existingDiary?.createdAt || isoString
+      createdAt: existingDiary?.createdAt || isoString,
+      _pendingSync: true
     };
 
     // Update state & local storage
@@ -958,7 +1247,8 @@ export const AttendanceProvider = ({ children }) => {
             ...r,
             workDiarySubmitted: true,
             diarySubmittedAt: timeString,
-            autoClosed: false
+            autoClosed: false,
+            _pendingSync: true
           };
           updatedTargetRecord = updated;
           return updated;
@@ -970,10 +1260,16 @@ export const AttendanceProvider = ({ children }) => {
     }
 
     try {
-      await Promise.allSettled([
+      const [diaryOk, recOk] = await Promise.all([
         saveWorkDiaryToSupabase(diaryRecord),
-        updatedTargetRecord ? saveRecordToSupabase(updatedTargetRecord) : Promise.resolve()
+        updatedTargetRecord ? saveRecordToSupabase(updatedTargetRecord) : Promise.resolve(false)
       ]);
+      if (diaryOk) {
+        setWorkDiaries(prev => prev.map(d => (d.id === diaryRecord.id ? stripPendingAndLargeData(d, []) : d)));
+      }
+      if (recOk && updatedTargetRecord) {
+        setRecords(prev => prev.map(r => (r.id === updatedTargetRecord.id ? stripPendingAndLargeData(r, []) : r)));
+      }
     } catch (err) {
       console.warn("Supabase persistence warning during submitDailyWorkDiary:", err);
     }
@@ -998,7 +1294,8 @@ export const AttendanceProvider = ({ children }) => {
     const isoString = options.isoString || now.toISOString();
     const todayStr = options.date || activeRec.date || todayIst;
 
-    let diarySavePromise = Promise.resolve();
+    let savedDiaryRecord = null;
+    let diarySavePromise = Promise.resolve(false);
     if (workDiaryData) {
       const existingDiary = workDiaries.find(d => d.employeeId === currentUser.id && d.date === todayStr);
       const diaryRecord = {
@@ -1012,8 +1309,10 @@ export const AttendanceProvider = ({ children }) => {
         shiftNotes: workDiaryData.shiftNotes || '',
         submittedAt: existingDiary?.submittedAt || timeString,
         updatedAt: timeString,
-        createdAt: existingDiary?.createdAt || isoString
+        createdAt: existingDiary?.createdAt || isoString,
+        _pendingSync: true
       };
+      savedDiaryRecord = diaryRecord;
       const updatedDiaries = existingDiary
         ? workDiaries.map(d => d.id === existingDiary.id ? diaryRecord : d)
         : [diaryRecord, ...workDiaries];
@@ -1034,7 +1333,8 @@ export const AttendanceProvider = ({ children }) => {
           status: 'CLOCK_OUT',
           workDiarySubmitted: hasDiary,
           autoClosed: !!options.autoClosed,
-          isEarlyClockOut: !!options.isEarlyClockOut
+          isEarlyClockOut: !!options.isEarlyClockOut,
+          _pendingSync: true
         };
         updatedTargetRecord = updated;
         return updated;
@@ -1047,13 +1347,15 @@ export const AttendanceProvider = ({ children }) => {
 
     // Guaranteed persistence: Await Supabase writes before completing clockOut
     try {
-      if (updatedTargetRecord) {
-        await Promise.allSettled([
-          diarySavePromise,
-          saveRecordToSupabase(updatedTargetRecord)
-        ]);
-      } else {
-        await diarySavePromise;
+      const [diaryOk, recOk] = await Promise.all([
+        diarySavePromise,
+        updatedTargetRecord ? saveRecordToSupabase(updatedTargetRecord) : Promise.resolve(false)
+      ]);
+      if (diaryOk && savedDiaryRecord) {
+        setWorkDiaries(prev => prev.map(d => (d.id === savedDiaryRecord.id ? stripPendingAndLargeData(d, []) : d)));
+      }
+      if (recOk && updatedTargetRecord) {
+        setRecords(prev => prev.map(r => (r.id === updatedTargetRecord.id ? stripPendingAndLargeData(r, []) : r)));
       }
     } catch (err) {
       console.warn("Supabase persistence warning during clockOut:", err);
@@ -1099,14 +1401,14 @@ export const AttendanceProvider = ({ children }) => {
     let cloudFileUrl = payslipData.fileData || null;
 
     if (payslipData.file || (payslipData.fileData && payslipData.fileData.startsWith('data:'))) {
-      try {
-        cloudFileUrl = await uploadFileToStorage(
-          payslipData.file || payslipData.fileData,
-          'payslips',
-          payslipData.fileName || `Payslip_${payslipData.month}_${payslipData.employeeName}`
-        );
-      } catch (err) {
-        console.warn("Payslip cloud upload notice:", err);
+      const uploadRes = await uploadFileResult(
+        payslipData.file || payslipData.fileData,
+        'payslips',
+        payslipData.fileName || `Payslip_${payslipData.month}_${payslipData.employeeName}`
+      );
+      cloudFileUrl = uploadRes.url;
+      if (!uploadRes.uploaded && typeof cloudFileUrl === 'string' && cloudFileUrl.startsWith('data:') && cloudFileUrl.length > MAX_INLINE_DATA_URL_LEN) {
+        setSyncError('Cloud Storage upload failed; large payslip file was not embedded in the database to protect egress quota.');
       }
     }
 
@@ -1146,14 +1448,14 @@ export const AttendanceProvider = ({ children }) => {
     let cloudFileUrl = docData.fileData || null;
 
     if (docData.file || (docData.fileData && docData.fileData.startsWith('data:'))) {
-      try {
-        cloudFileUrl = await uploadFileToStorage(
-          docData.file || docData.fileData,
-          'documents',
-          docData.fileName || docData.title
-        );
-      } catch (err) {
-        console.warn("Document cloud upload notice:", err);
+      const uploadRes = await uploadFileResult(
+        docData.file || docData.fileData,
+        'documents',
+        docData.fileName || docData.title
+      );
+      cloudFileUrl = uploadRes.url;
+      if (!uploadRes.uploaded && typeof cloudFileUrl === 'string' && cloudFileUrl.startsWith('data:') && cloudFileUrl.length > MAX_INLINE_DATA_URL_LEN) {
+        setSyncError('Cloud Storage upload failed; large document file was not embedded in the database to protect egress quota.');
       }
     }
 
@@ -1275,12 +1577,15 @@ export const AttendanceProvider = ({ children }) => {
     try {
       setRecords(prev => {
         const updated = prev.filter(r => r.id !== recordId);
-        localStorage.setItem('intime_attendance_records', JSON.stringify(updated));
+        safeSetLocalStorage('intime_records', updated);
         return updated;
       });
       if (supabase) {
         const { error } = await supabase.from('attendance_records').delete().eq('id', recordId);
-        if (error) console.error("Error deleting attendance record from Supabase:", error);
+        if (error) {
+          console.error("Error deleting attendance record from Supabase:", error);
+          setSyncError(formatSyncErrorMessage(error));
+        }
       }
     } catch (e) {
       console.warn("Delete attendance record error:", e);
@@ -1333,6 +1638,9 @@ export const AttendanceProvider = ({ children }) => {
   // Modal control state for employee profile modal
   const [showProfileModal, setShowProfileModal] = useState(false);
 
+  const refreshSync = useCallback(() => syncWithSupabase({ force: true }), [syncWithSupabase]);
+  const clearSyncError = useCallback(() => setSyncError(null), []);
+
   return (
     <AttendanceContext.Provider
       value={{
@@ -1351,6 +1659,11 @@ export const AttendanceProvider = ({ children }) => {
         workDiaries,
         showProfileModal,
         setShowProfileModal,
+        syncError,
+        isSyncing,
+        lastSyncedAt,
+        refreshSync,
+        clearSyncError,
         login,
         registerEmployee,
         logout,
